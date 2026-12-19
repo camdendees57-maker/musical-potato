@@ -1,0 +1,35 @@
+name: Build iOS Dylib
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile arm64 dylib for iOS
+        run: |
+          xcrun -sdk iphoneos clang \
+            -dynamiclib \
+            -arch arm64 \
+            -miphoneos-version-min=15.0 \
+            -O2 -fobjc-arc \
+            -framework Foundation \
+            -framework UIKit \
+            -install_name @loader_path/appdumper.dylib \
+            -o appdumper.dylib dumper.m
+
+      - name: Sign with ldid (TrollStore-friendly)
+        run: |
+          brew install ldid || true
+          ldid -S appdumper.dylib || codesign --force --sign - appdumper.dylib
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: appdumper-ios-dylib
+          path: appdumper.dylib
