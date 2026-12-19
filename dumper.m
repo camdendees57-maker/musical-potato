@@ -11,6 +11,31 @@ static NSString *documentsDumpPath(void) {
     return [docs stringByAppendingPathComponent:@"app_dump.txt"];
 }
 
+static UIWindow *findKeyWindow(void) {
+    UIWindow *fallback = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        for (UIWindow *w in ws.windows) {
+            if (w.isKeyWindow) return w;
+            if (!fallback && w.isMainWindow) fallback = w;
+        }
+    }
+    if (fallback) return fallback;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        if (ws.windows.firstObject) return ws.windows.firstObject;
+    }
+    return nil;
+}
+
+static UIViewController *topViewController(UIViewController *root) {
+    UIViewController *vc = root;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    return vc;
+}
+
 static void dumpClasses(NSMutableString *out) {
     int numClasses = objc_getClassList(NULL, 0);
     if (numClasses <= 0) return;
@@ -24,9 +49,7 @@ static void dumpClasses(NSMutableString *out) {
     }
     [names sortUsingSelector:@selector(compare:)];
 
-    [out appendString:@"\n========================================\n"];
-    [out appendString:@" OBJECTIVE-C CLASSES\n"];
-    [out appendString:@"========================================\n"];
+    [out appendString:@"\n========================================\n OBJECTIVE-C CLASSES\n========================================\n"];
 
     for (NSString *name in names) {
         Class cls = NSClassFromString(name);
@@ -103,19 +126,22 @@ static void dumpResources(NSMutableString *out) {
 }
 
 static void presentShareSheet(NSString *path) {
-    UIWindow *window = nil;
-    for (UIWindow *w in UIApplication.sharedApplication.windows) {
-        if (w.isKeyWindow) { window = w; break; }
+    UIWindow *window = findKeyWindow();
+    if (!window) {
+        NSLog(@"[appdumper] no window — skipping share sheet");
+        return;
     }
-    if (!window) window = UIApplication.sharedApplication.windows.firstObject;
-    UIViewController *root = window.rootViewController;
-    if (!root) return;
+    UIViewController *root = topViewController(window.rootViewController);
+    if (!root) {
+        NSLog(@"[appdumper] no root VC — skipping share sheet");
+        return;
+    }
 
     UIActivityViewController *vc = [[UIActivityViewController alloc]
         initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
     vc.popoverPresentationController.sourceView = window;
-    vc.popoverPresentationController.sourceRect = CGRectMake(window.bounds.size.width/2,
-                                                             window.bounds.size.height/2, 1, 1);
+    vc.popoverPresentationController.sourceRect = CGRectMake(window.bounds.size.width / 2,
+                                                             window.bounds.size.height / 2, 1, 1);
 
     dispatch_async(dispatch_get_main_queue(), ^{
         [root presentViewController:vc animated:YES completion:nil];
