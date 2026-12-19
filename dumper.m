@@ -22,7 +22,7 @@ static NSArray<NSString *> *filterKeywords(void) {
             @"prize", @"loot", @"drop",
             // store / purchase plumbing (where these live)
             @"store", @"shop", @"purchase", @"iap", @"paywall", @"sku",
-            @"product", @"price", @"wallet", @"account", @"transaction",
+            @"product", @"price", @"account", @"transaction",
             // generic
             @"bundle", @"pack", @"chest", @"box", @"spin", @"wheel",
         ];
@@ -53,15 +53,10 @@ static UIWindow *findKeyWindow(void) {
         UIWindowScene *ws = (UIWindowScene *)scene;
         for (UIWindow *w in ws.windows) {
             if (w.isKeyWindow) return w;
-            if (!fallback && w.isMainWindow) fallback = w;
+            if (!fallback) fallback = w;
         }
     }
     if (fallback) return fallback;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-        UIWindowScene *ws = (UIWindowScene *)scene;
-        if (ws.windows.firstObject) return ws.windows.firstObject;
-    }
     return nil;
 }
 
@@ -92,8 +87,6 @@ static void dumpClasses(NSMutableString *out) {
         Class cls = NSClassFromString(name);
         if (!cls) continue;
 
-        // Decide if this class survives: either its name matches,
-        // or any of its members/props/ivars do.
         BOOL classMatches = matchesFilter(name);
         NSMutableArray<NSString *> *keptMethods = [NSMutableArray array];
         NSMutableArray<NSString *> *keptClassMethods = [NSMutableArray array];
@@ -160,7 +153,6 @@ static void dumpClasses(NSMutableString *out) {
 }
 
 static void dumpLoadedImages(NSMutableString *out) {
-    // Images are rarely keyword-relevant but keep it in case a framework name matches
     [out appendString:@"\n========================================\n FILTERED LOADED IMAGES\n========================================\n"];
     uint32_t count = _dyld_image_count();
     NSInteger hits = 0;
@@ -187,7 +179,7 @@ static void dumpStrings(NSMutableString *out) {
     NSUInteger len = data.length;
     NSMutableString *cur = [NSMutableString string];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
-    NSInteger hits = 0;
+    __block NSInteger hits = 0;
 
     void (^flush)(void) = ^{
         if (cur.length < 4) { [cur setString:@""]; return; }
