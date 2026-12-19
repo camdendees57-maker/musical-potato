@@ -1,19 +1,18 @@
-// dumper.m — iOS dylib, OPTIMIZED filtered dump for chat upload
+// dumper.m — iOS dylib, OPTIMIZED filtered dump + ROBUST share sheet
 // Output: prioritized, compact, coin/currency/gift-related internals only
-// Typical size: 100–300 KB (fits chat upload / LLM context)
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
 #import <UIKit/UIKit.h>
 
-// ---------- Tunable caps (edit to widen/narrow) ----------
-static const NSUInteger kMaxP1Classes  = 150;   // classes whose NAME matches
-static const NSUInteger kMaxP2Classes  = 300;   // classes where only members match
-static const NSUInteger kMaxMembersP1  = 80;    // members shown per P1 class
-static const NSUInteger kMaxMembersP2  = 30;    // members shown per P2 class
-static const NSUInteger kMaxStrings    = 300;   // identifier-like strings
-static const NSUInteger kMaxResources  = 100;   // resource paths
-static const NSUInteger kMaxStringLen  = 80;    // longer = probably prose
+// ---------- Tunable caps ----------
+static const NSUInteger kMaxP1Classes  = 150;
+static const NSUInteger kMaxP2Classes  = 300;
+static const NSUInteger kMaxMembersP1  = 80;
+static const NSUInteger kMaxMembersP2  = 30;
+static const NSUInteger kMaxStrings    = 300;
+static const NSUInteger kMaxResources  = 100;
+static const NSUInteger kMaxStringLen  = 80;
 
 // ---------- Keywords (exact token match, case-insensitive) ----------
 static NSArray<NSString *> *filterKeywords(void) {
@@ -51,7 +50,7 @@ static NSArray<NSString *> *filterKeywords(void) {
     return kws;
 }
 
-// ---------- Tokenization (camelCase + separators) ----------
+// ---------- Tokenization ----------
 static NSArray<NSString *> *tokenize(NSString *s) {
     NSMutableArray *tokens = [NSMutableArray array];
     NSUInteger len = s.length;
@@ -75,7 +74,6 @@ static NSArray<NSString *> *tokenize(NSString *s) {
     return tokens;
 }
 
-// Exact token match — avoids "discount" matching "account", "presentation" matching "present"
 static BOOL matchesFilter(NSString *s) {
     if (s.length == 0) return NO;
     for (NSString *tok in tokenize(s)) {
@@ -87,22 +85,15 @@ static BOOL matchesFilter(NSString *s) {
     return NO;
 }
 
-// Drop prose, keep code identifiers (compressed output)
 static BOOL looksLikeIdentifier(NSString *s) {
     if (s.length < 3 || s.length > kMaxStringLen) return NO;
-
     NSUInteger spaceCount = 0;
-    for (NSUInteger i = 0; i < s.length; i++) {
+    for (NSUInteger i = 0; i < s.length; i++)
         if ([s characterAtIndex:i] == ' ') spaceCount++;
-    }
-    if (spaceCount > 3) return NO;   // sentences = drop
-
-    // separator chars → identifier
+    if (spaceCount > 3) return NO;
     if ([s rangeOfCharacterFromSet:
          [NSCharacterSet characterSetWithCharactersInString:@"_.:/-"]].location != NSNotFound)
         return YES;
-
-    // camelCase boundary
     for (NSUInteger i = 1; i < s.length; i++) {
         unichar c = [s characterAtIndex:i];
         if (c >= 'A' && c <= 'Z') {
@@ -110,40 +101,59 @@ static BOOL looksLikeIdentifier(NSString *s) {
             if (prev >= 'a' && prev <= 'z') return YES;
         }
     }
-
-    // short strings → keep (covers "coin", "coins", "Buy Coins", etc.)
     if (s.length <= 30) return YES;
     return NO;
 }
 
-// ---------- Paths / helpers ----------
-static NSString *documentsDumpPath(void) {
-    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    NSString *docs = paths.firstObject;
-    if (!docs) docs = NSTemporaryDirectory();
-    return [docs stringByAppendingPathComponent:@"app_dump.txt"];
-}
-
+// ---------- Window / VC helpers (robust) ----------
 static UIWindow *findKeyWindow(void) {
     UIWindow *fallback = nil;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         UIWindowScene *ws = (UIWindowScene *)scene;
         for (UIWindow *w in ws.windows) {
-            if (w.isKeyWindow) return w;
-            if (!fallback) fallback = w;
+            if (w.isKeyWindow && !w.isHidden) return w;
+            if (!fallback && !w.isHidden) fallback = w;
         }
     }
-    return fallback;
+    if (fallback) return fallback;
+
+    // Pre-UISceneDelegate fallback
+    id<UIApplicationDelegate> del = UIApplication.sharedApplication.delegate;
+    if ([del respondsToSelector:@selector(window)]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        UIWindow *w = (UIWindow *)[del performSelector:@selector(window)];
+#pragma clang diagnostic pop
+        if (w) return w;
+    }
+    return nil;
 }
 
-static UIViewController *topViewController(UIViewController *root) {
-    UIViewController *vc = root;
-    while (vc.presentedViewController) vc = vc.presentedViewController;
+// Walk presentedViewController chain AND verify view is in a window
+static UIViewController *topVisibleViewController(void) {
+    UIWindow *w = findKeyWindow();
+    if (!w) return nil;
+    UIViewController *vc = w.rootViewController;
+    if (!vc) return nil;
+
+    // Walk presented chain
+    for (int i = 0; i < 32; i++) {
+        UIViewController *p = vc.presentedViewController;
+        if (!p || p.isBeingDismissed) break;
+        vc = p;
+    }
+
+    // If the view isn't in a window, try presenting from the window's root instead
+    if (!vc.isViewLoaded || vc.view.window == nil) {
+        UIViewController *root = w.rootViewController;
+        if (root && root.isViewLoaded && root.view.window != nil) return root;
+        return root;  // present anyway, we're out of options
+    }
     return vc;
 }
 
-// ---------- Class detail formatter ----------
+// ---------- Class detail ----------
 static void appendClassDetail(NSMutableString *out, Class cls, NSString *name,
                               BOOL includeAllMembers, NSString *matchedNote) {
     [out appendFormat:@"\n[%@]", name];
@@ -156,23 +166,22 @@ static void appendClassDetail(NSMutableString *out, Class cls, NSString *name,
     NSUInteger emitted = 0;
     unsigned int cnt;
 
-    // ivars (sorted)
-    NSMutableArray<NSString *> *ivNames = [NSMutableArray array];
+    // ivars
+    NSMutableArray<NSString *> *ivLines = [NSMutableArray array];
     Ivar *ivars = class_copyIvarList(cls, &cnt);
     for (unsigned int i = 0; i < cnt; i++) {
-        [ivNames addObject:[NSString stringWithUTF8String:ivar_getName(ivars[i])] ?: @"?"];
-    }
-    NSMutableArray *ivTypes = [NSMutableArray array];
-    for (unsigned int i = 0; i < cnt; i++) {
-        [ivTypes addObject:[NSString stringWithUTF8String:ivar_getTypeEncoding(ivars[i])] ?: @"?"];
+        NSString *n = [NSString stringWithUTF8String:ivar_getName(ivars[i])] ?: @"?";
+        if (includeAllMembers || matchesFilter(n)) {
+            NSString *t = [NSString stringWithUTF8String:ivar_getTypeEncoding(ivars[i])] ?: @"?";
+            [ivLines addObject:[NSString stringWithFormat:@"  ivar %@:%@", n, t]];
+        }
     }
     free(ivars);
-    for (NSUInteger i = 0; i < ivNames.count && emitted < memberCap; i++) {
-        NSString *n = ivNames[i];
-        if (includeAllMembers || matchesFilter(n)) {
-            [out appendFormat:@"  ivar %@:%@\n", n, ivTypes[i]];
-            emitted++;
-        }
+    [ivLines sortUsingSelector:@selector(compare:)];
+    for (NSString *l in ivLines) {
+        if (emitted >= memberCap) break;
+        [out appendFormat:@"%@\n", l];
+        emitted++;
     }
 
     // properties
@@ -227,7 +236,7 @@ static void appendClassDetail(NSMutableString *out, Class cls, NSString *name,
         [out appendFormat:@"  ... (capped at %lu)\n", (unsigned long)memberCap];
 }
 
-// ---------- Class scan ----------
+// ---------- Scanners ----------
 static void scanClasses(NSMutableArray *p1Names, NSMutableArray *p2Names) {
     int numClasses = objc_getClassList(NULL, 0);
     if (numClasses <= 0) return;
@@ -272,13 +281,11 @@ static void scanClasses(NSMutableArray *p1Names, NSMutableArray *p2Names) {
         }
         free(methods);
 
-        if (hits.count > 0) {
+        if (hits.count > 0)
             [p2Names addObject:@{@"name": name, @"hits": [hits copy]}];
-        }
     }
 }
 
-// ---------- String scan ----------
 static void scanStrings(NSMutableArray<NSString *> *stringOut) {
     NSString *exec = [[NSBundle mainBundle] executablePath];
     if (!exec) return;
@@ -313,7 +320,6 @@ static void scanStrings(NSMutableArray<NSString *> *stringOut) {
         [stringOut removeObjectsInRange:NSMakeRange(kMaxStrings, stringOut.count - kMaxStrings)];
 }
 
-// ---------- Resource scan ----------
 static void scanResources(NSMutableArray<NSString *> *resOut) {
     NSBundle *b = [NSBundle mainBundle];
     NSString *resPath = [b resourcePath];
@@ -329,20 +335,128 @@ static void scanResources(NSMutableArray<NSString *> *resOut) {
         [resOut removeObjectsInRange:NSMakeRange(kMaxResources, resOut.count - kMaxResources)];
 }
 
-// ---------- Share sheet ----------
-static void presentShareSheet(NSString *path) {
-    UIWindow *window = findKeyWindow();
-    if (!window) { NSLog(@"[appdumper] no window"); return; }
-    UIViewController *root = topViewController(window.rootViewController);
-    if (!root) { NSLog(@"[appdumper] no root VC"); return; }
+// ---------- Multi-path write ----------
+static NSArray<NSString *> *writeDumpToDisk(NSString *content) {
+    NSMutableArray<NSString *> *written = [NSMutableArray array];
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *docs = paths.firstObject;
+    if (docs) {
+        if (![fm fileExistsAtPath:docs]) {
+            [fm createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:nil];
+        }
+        NSString *p = [docs stringByAppendingPathComponent:@"app_dump.txt"];
+        NSError *err = nil;
+        if ([content writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:&err]) {
+            [written addObject:p];
+            NSLog(@"[appdumper] wrote %@ (%lu bytes)", p, (unsigned long)content.length);
+        } else {
+            NSLog(@"[appdumper] FAILED %@: %@", p, err);
+        }
+    }
+
+    // /tmp fallback
+    NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"app_dump.txt"];
+    NSError *err = nil;
+    if ([content writeToFile:tmpPath atomically:YES encoding:NSUTF8StringEncoding error:&err]) {
+        [written addObject:tmpPath];
+        NSLog(@"[appdumper] wrote %@ (%lu bytes)", tmpPath, (unsigned long)content.length);
+    } else {
+        NSLog(@"[appdumper] FAILED %@: %@", tmpPath, err);
+    }
+
+    return written;
+}
+
+// ---------- Share sheet (robust with retry + fallback) ----------
+static void showFallbackAlert(NSString *path) {
+    UIViewController *top = topVisibleViewController();
+    if (!top) {
+        NSLog(@"[appdumper] fallback alert: no VC — path is %@", path);
+        UIPasteboard.generalPasteboard.string = path;
+        return;
+    }
+
+    NSString *msg = [NSString stringWithFormat:
+        @"Dump saved to:\n\n%@\n\nPath copied to clipboard.", path];
+
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"Dump Saved"
+                          message:msg
+                   preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Copy Path"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        UIPasteboard.generalPasteboard.string = path;
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+
+    UIPasteboard.generalPasteboard.string = path;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            [top presentViewController:alert animated:YES completion:nil];
+        } @catch (NSException *e) {
+            NSLog(@"[appdumper] alert present threw: %@", e);
+        }
+    });
+}
+
+static void presentShareSheetRecursive(NSString *path, int attempt) {
+    if (attempt > 3) {
+        NSLog(@"[appdumper] share sheet failed 3x — falling back to alert");
+        showFallbackAlert(path);
+        return;
+    }
+
+    UIViewController *top = topVisibleViewController();
+    if (!top) {
+        NSLog(@"[appdumper] attempt %d: no top VC, retrying...", attempt);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            presentShareSheetRecursive(path, attempt + 1);
+        });
+        return;
+    }
+
+    if (!top.isViewLoaded || top.view.window == nil) {
+        NSLog(@"[appdumper] attempt %d: top VC not in window, retrying...", attempt);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            presentShareSheetRecursive(path, attempt + 1);
+        });
+        return;
+    }
 
     UIActivityViewController *vc = [[UIActivityViewController alloc]
         initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
-    vc.popoverPresentationController.sourceView = window;
-    vc.popoverPresentationController.sourceRect = CGRectMake(window.bounds.size.width / 2,
-                                                             window.bounds.size.height / 2, 1, 1);
+
+    UIWindow *w = top.view.window;
+    vc.popoverPresentationController.sourceView = w;
+    vc.popoverPresentationController.sourceRect = CGRectMake(
+        w.bounds.size.width / 2, w.bounds.size.height / 2, 1, 1);
+
+    __block BOOL didPresent = NO;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [root presentViewController:vc animated:YES completion:nil];
+        @try {
+            [top presentViewController:vc animated:YES completion:^{
+                didPresent = YES;
+                NSLog(@"[appdumper] share sheet presented on attempt %d", attempt);
+            }];
+        } @catch (NSException *e) {
+            NSLog(@"[appdumper] present threw: %@", e);
+        }
+    });
+
+    // If presentation didn't happen within 3s, retry
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!didPresent) {
+            NSLog(@"[appdumper] attempt %d did not present, retrying...", attempt);
+            presentShareSheetRecursive(path, attempt + 1);
+        }
     });
 }
 
@@ -366,9 +480,8 @@ static void dumpAll(void) {
 
         NSMutableString *out = [NSMutableString string];
 
-        // header
         [out appendString:@"# APP DUMP — FILTERED (coins/currency/gifts)\n"];
-        [out appendString:@"# Format: P1=name match (highest value) | P2=member match | strings | resources\n"];
+        [out appendString:@"# Format: P1=name match | P2=member match | strings | resources\n"];
         [out appendFormat:@"# App:        %@\n", [b objectForInfoDictionaryKey:@"CFBundleName"] ?: @"?"];
         [out appendFormat:@"# Bundle:     %@\n", [b bundleIdentifier] ?: @"?"];
         [out appendFormat:@"# Version:    %@ (%@)\n",
@@ -384,12 +497,10 @@ static void dumpAll(void) {
         [out appendFormat:@"# Resources:   %lu\n", (unsigned long)resources.count];
         [out appendString:@"\n"];
 
-        // P1 quick-scan list
         [out appendFormat:@"=== P1 CLASS NAMES (%lu) ===\n", (unsigned long)p1Names.count];
         for (NSString *n in p1Names) [out appendFormat:@"%@\n", n];
         [out appendString:@"\n"];
 
-        // P1 detail
         [out appendFormat:@"=== P1 DETAIL (%lu) ===\n", (unsigned long)p1Names.count];
         for (NSString *n in p1Names) {
             Class cls = NSClassFromString(n);
@@ -398,7 +509,6 @@ static void dumpAll(void) {
         }
         [out appendString:@"\n"];
 
-        // P2 names + hit summary
         [out appendFormat:@"=== P2 CLASS NAMES (%lu) ===\n", (unsigned long)p2Names.count];
         for (NSDictionary *d in p2Names) {
             [out appendFormat:@"%@  (%@)\n", d[@"name"],
@@ -406,7 +516,6 @@ static void dumpAll(void) {
         }
         [out appendString:@"\n"];
 
-        // P2 detail (only matching members)
         [out appendFormat:@"=== P2 DETAIL (%lu) ===\n", (unsigned long)p2Names.count];
         for (NSDictionary *d in p2Names) {
             Class cls = NSClassFromString(d[@"name"]);
@@ -416,27 +525,43 @@ static void dumpAll(void) {
         }
         [out appendString:@"\n"];
 
-        // strings
         [out appendFormat:@"=== STRINGS (%lu) ===\n", (unsigned long)strings.count];
         for (NSString *s in strings) [out appendFormat:@"%@\n", s];
         [out appendString:@"\n"];
 
-        // resources
         [out appendFormat:@"=== RESOURCES (%lu) ===\n", (unsigned long)resources.count];
         for (NSString *s in resources) [out appendFormat:@"%@\n", s];
 
-        // footer with size
         NSData *tmp = [out dataUsingEncoding:NSUTF8StringEncoding];
         [out appendFormat:@"\n# Total: %lu bytes (%.1f KB)\n",
             (unsigned long)tmp.length, (double)tmp.length / 1024.0];
 
-        NSString *path = documentsDumpPath();
-        NSError *err = nil;
-        BOOL ok = [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&err];
-        NSLog(@"[appdumper] wrote %lu bytes to %@ (ok=%d err=%@)",
-              (unsigned long)out.length, path, ok, err);
+        NSArray<NSString *> *paths = writeDumpToDisk(out);
+        if (paths.count == 0) {
+            NSLog(@"[appdumper] NO PATHS WRITABLE — aborting share");
+            return;
+        }
 
-        if (ok) presentShareSheet(path);
+        // Prefer Documents path for sharing
+        NSString *sharePath = paths.firstObject;
+        for (NSString *p in paths) {
+            if ([p rangeOfString:@"/Documents/"].location != NSNotFound) {
+                sharePath = p;
+                break;
+            }
+        }
+        NSLog(@"[appdumper] sharing from: %@", sharePath);
+
+        // Wait for the app to be fully active before presenting
+        if (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) {
+            NSLog(@"[appdumper] app in background — waiting 3s");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                presentShareSheetRecursive(sharePath, 1);
+            });
+        } else {
+            presentShareSheetRecursive(sharePath, 1);
+        }
     } @catch (NSException *e) {
         NSLog(@"[appdumper] exception: %@", e);
     }
@@ -445,6 +570,6 @@ static void dumpAll(void) {
 __attribute__((constructor))
 static void appdumper_init(void) {
     NSLog(@"[appdumper] loaded into %@", [[NSBundle mainBundle] bundlePath]);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ dumpAll(); });
 }
