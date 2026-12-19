@@ -1,44 +1,122 @@
-// dumper.m — iOS dylib, filtered dump (coins / currency / gifts) → Documents + share sheet
+// dumper.m — iOS dylib, OPTIMIZED filtered dump for chat upload
+// Output: prioritized, compact, coin/currency/gift-related internals only
+// Typical size: 100–300 KB (fits chat upload / LLM context)
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
 #import <UIKit/UIKit.h>
 
-// ---------- Keyword filter ----------
-// Case-insensitive substring match. Edit this list to widen/narrow the net.
+// ---------- Tunable caps (edit to widen/narrow) ----------
+static const NSUInteger kMaxP1Classes  = 150;   // classes whose NAME matches
+static const NSUInteger kMaxP2Classes  = 300;   // classes where only members match
+static const NSUInteger kMaxMembersP1  = 80;    // members shown per P1 class
+static const NSUInteger kMaxMembersP2  = 30;    // members shown per P2 class
+static const NSUInteger kMaxStrings    = 300;   // identifier-like strings
+static const NSUInteger kMaxResources  = 100;   // resource paths
+static const NSUInteger kMaxStringLen  = 80;    // longer = probably prose
+
+// ---------- Keywords (exact token match, case-insensitive) ----------
 static NSArray<NSString *> *filterKeywords(void) {
     static NSArray<NSString *> *kws;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         kws = @[
             // coins
-            @"coin", @"coins", @"token", @"tokens", @"gem", @"gems", @"diamond",
-            @"crystal", @"ingot", @"gold", @"silver", @"bronze",
-            // currency / money
-            @"currency", @"money", @"cash", @"balance", @"wallet", @"credit",
-            @"credits", @"point", @"points", @"voucher", @"coupon",
+            @"coin", @"coins", @"token", @"tokens",
+            @"gem", @"gems", @"diamond", @"diamonds",
+            @"crystal", @"crystals", @"ingot", @"ingots",
+            @"gold", @"silver", @"bronze",
+            // currency
+            @"currency", @"currencies", @"money", @"cash",
+            @"balance", @"wallet", @"wallets",
+            @"credit", @"credits", @"point", @"points",
+            @"voucher", @"vouchers", @"coupon", @"coupons",
             // gifts
-            @"gift", @"gifts", @"present", @"reward", @"rewards", @"bonus",
-            @"prize", @"loot", @"drop",
-            // store / purchase plumbing (where these live)
-            @"store", @"shop", @"purchase", @"iap", @"paywall", @"sku",
-            @"product", @"price", @"account", @"transaction",
-            // generic
-            @"bundle", @"pack", @"chest", @"box", @"spin", @"wheel",
+            @"gift", @"gifts", @"present", @"presents",
+            @"reward", @"rewards", @"bonus", @"bonuses",
+            @"prize", @"prizes", @"loot", @"drop", @"drops",
+            // store plumbing
+            @"store", @"stores", @"shop", @"shops",
+            @"purchase", @"purchases", @"iap",
+            @"paywall", @"paywalls", @"sku", @"skus",
+            @"product", @"products", @"price", @"prices",
+            @"account", @"accounts",
+            @"transaction", @"transactions",
+            // containers
+            @"bundle", @"bundles", @"pack", @"packs",
+            @"chest", @"chests", @"box", @"boxes",
+            @"spin", @"spins", @"wheel", @"wheels",
         ];
     });
     return kws;
 }
 
+// ---------- Tokenization (camelCase + separators) ----------
+static NSArray<NSString *> *tokenize(NSString *s) {
+    NSMutableArray *tokens = [NSMutableArray array];
+    NSUInteger len = s.length;
+    NSMutableString *cur = [NSMutableString string];
+    for (NSUInteger i = 0; i < len; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c == '_' || c == '.' || c == '-' || c == '/' || c == ':' || c == ' ') {
+            if (cur.length > 0) { [tokens addObject:cur.copy]; [cur setString:@""]; }
+            continue;
+        }
+        if (c >= 'A' && c <= 'Z' && cur.length > 0) {
+            unichar prev = [s characterAtIndex:i - 1];
+            if (prev >= 'a' && prev <= 'z') {
+                [tokens addObject:cur.copy];
+                [cur setString:@""];
+            }
+        }
+        [cur appendFormat:@"%C", c];
+    }
+    if (cur.length > 0) [tokens addObject:cur.copy];
+    return tokens;
+}
+
+// Exact token match — avoids "discount" matching "account", "presentation" matching "present"
 static BOOL matchesFilter(NSString *s) {
     if (s.length == 0) return NO;
-    NSString *low = s.lowercaseString;
-    for (NSString *kw in filterKeywords()) {
-        if ([low containsString:kw]) return YES;
+    for (NSString *tok in tokenize(s)) {
+        NSString *tlow = tok.lowercaseString;
+        for (NSString *kw in filterKeywords()) {
+            if ([tlow isEqualToString:kw]) return YES;
+        }
     }
     return NO;
 }
 
+// Drop prose, keep code identifiers (compressed output)
+static BOOL looksLikeIdentifier(NSString *s) {
+    if (s.length < 3 || s.length > kMaxStringLen) return NO;
+
+    NSUInteger spaceCount = 0;
+    for (NSUInteger i = 0; i < s.length; i++) {
+        if ([s characterAtIndex:i] == ' ') spaceCount++;
+    }
+    if (spaceCount > 3) return NO;   // sentences = drop
+
+    // separator chars → identifier
+    if ([s rangeOfCharacterFromSet:
+         [NSCharacterSet characterSetWithCharactersInString:@"_.:/-"]].location != NSNotFound)
+        return YES;
+
+    // camelCase boundary
+    for (NSUInteger i = 1; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c >= 'A' && c <= 'Z') {
+            unichar prev = [s characterAtIndex:i - 1];
+            if (prev >= 'a' && prev <= 'z') return YES;
+        }
+    }
+
+    // short strings → keep (covers "coin", "coins", "Buy Coins", etc.)
+    if (s.length <= 30) return YES;
+    return NO;
+}
+
+// ---------- Paths / helpers ----------
 static NSString *documentsDumpPath(void) {
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     NSString *docs = paths.firstObject;
@@ -56,8 +134,7 @@ static UIWindow *findKeyWindow(void) {
             if (!fallback) fallback = w;
         }
     }
-    if (fallback) return fallback;
-    return nil;
+    return fallback;
 }
 
 static UIViewController *topViewController(UIViewController *root) {
@@ -66,128 +143,160 @@ static UIViewController *topViewController(UIViewController *root) {
     return vc;
 }
 
-// ---------- Dumpers (all filtered) ----------
-static void dumpClasses(NSMutableString *out) {
+// ---------- Class detail formatter ----------
+static void appendClassDetail(NSMutableString *out, Class cls, NSString *name,
+                              BOOL includeAllMembers, NSString *matchedNote) {
+    [out appendFormat:@"\n[%@]", name];
+    Class sup = class_getSuperclass(cls);
+    if (sup) [out appendFormat:@" super=%@", NSStringFromClass(sup)];
+    if (matchedNote.length) [out appendFormat:@"  (%@)", matchedNote];
+    [out appendString:@"\n"];
+
+    NSUInteger memberCap = includeAllMembers ? kMaxMembersP1 : kMaxMembersP2;
+    NSUInteger emitted = 0;
+    unsigned int cnt;
+
+    // ivars (sorted)
+    NSMutableArray<NSString *> *ivNames = [NSMutableArray array];
+    Ivar *ivars = class_copyIvarList(cls, &cnt);
+    for (unsigned int i = 0; i < cnt; i++) {
+        [ivNames addObject:[NSString stringWithUTF8String:ivar_getName(ivars[i])] ?: @"?"];
+    }
+    NSMutableArray *ivTypes = [NSMutableArray array];
+    for (unsigned int i = 0; i < cnt; i++) {
+        [ivTypes addObject:[NSString stringWithUTF8String:ivar_getTypeEncoding(ivars[i])] ?: @"?"];
+    }
+    free(ivars);
+    for (NSUInteger i = 0; i < ivNames.count && emitted < memberCap; i++) {
+        NSString *n = ivNames[i];
+        if (includeAllMembers || matchesFilter(n)) {
+            [out appendFormat:@"  ivar %@:%@\n", n, ivTypes[i]];
+            emitted++;
+        }
+    }
+
+    // properties
+    objc_property_t *props = class_copyPropertyList(cls, &cnt);
+    NSMutableArray<NSString *> *propLines = [NSMutableArray array];
+    for (unsigned int i = 0; i < cnt; i++) {
+        NSString *n = [NSString stringWithUTF8String:property_getName(props[i])] ?: @"?";
+        if (includeAllMembers || matchesFilter(n)) {
+            [propLines addObject:[NSString stringWithFormat:@"  prop %@:%s",
+                n, property_getAttributes(props[i])]];
+        }
+    }
+    free(props);
+    [propLines sortUsingSelector:@selector(compare:)];
+    for (NSString *l in propLines) {
+        if (emitted >= memberCap) break;
+        [out appendFormat:@"%@\n", l];
+        emitted++;
+    }
+
+    // instance methods
+    NSMutableArray<NSString *> *selNames = [NSMutableArray array];
+    Method *methods = class_copyMethodList(cls, &cnt);
+    for (unsigned int i = 0; i < cnt; i++)
+        [selNames addObject:NSStringFromSelector(method_getName(methods[i]))];
+    free(methods);
+    [selNames sortUsingSelector:@selector(compare:)];
+    for (NSString *sel in selNames) {
+        if (emitted >= memberCap) break;
+        if (includeAllMembers || matchesFilter(sel)) {
+            [out appendFormat:@"  - %@\n", sel];
+            emitted++;
+        }
+    }
+
+    // class methods
+    NSMutableArray<NSString *> *clsNames = [NSMutableArray array];
+    methods = class_copyMethodList(object_getClass(cls), &cnt);
+    for (unsigned int i = 0; i < cnt; i++)
+        [clsNames addObject:NSStringFromSelector(method_getName(methods[i]))];
+    free(methods);
+    [clsNames sortUsingSelector:@selector(compare:)];
+    for (NSString *sel in clsNames) {
+        if (emitted >= memberCap) break;
+        if (includeAllMembers || matchesFilter(sel)) {
+            [out appendFormat:@"  + %@\n", sel];
+            emitted++;
+        }
+    }
+
+    if (emitted >= memberCap)
+        [out appendFormat:@"  ... (capped at %lu)\n", (unsigned long)memberCap];
+}
+
+// ---------- Class scan ----------
+static void scanClasses(NSMutableArray *p1Names, NSMutableArray *p2Names) {
     int numClasses = objc_getClassList(NULL, 0);
     if (numClasses <= 0) return;
     Class *classes = (Class *)malloc(sizeof(Class) * numClasses);
     objc_getClassList(classes, numClasses);
 
-    NSMutableArray *names = [NSMutableArray arrayWithCapacity:numClasses];
+    NSMutableArray *all = [NSMutableArray arrayWithCapacity:numClasses];
     for (int i = 0; i < numClasses; i++) {
         NSString *n = NSStringFromClass(classes[i]);
-        if (n) [names addObject:n];
+        if (n) [all addObject:n];
     }
-    [names sortUsingSelector:@selector(compare:)];
+    [all sortUsingSelector:@selector(compare:)];
+    free(classes);
 
-    [out appendString:@"\n========================================\n FILTERED CLASSES (coins/currency/gifts)\n========================================\n"];
-
-    NSInteger classHits = 0;
-    for (NSString *name in names) {
+    for (NSString *name in all) {
         Class cls = NSClassFromString(name);
         if (!cls) continue;
 
-        BOOL classMatches = matchesFilter(name);
-        NSMutableArray<NSString *> *keptMethods = [NSMutableArray array];
-        NSMutableArray<NSString *> *keptClassMethods = [NSMutableArray array];
-        NSMutableArray<NSString *> *keptIvars = [NSMutableArray array];
-        NSMutableArray<NSString *> *keptProps = [NSMutableArray array];
+        if (matchesFilter(name)) {
+            [p1Names addObject:name];
+            continue;
+        }
 
+        NSMutableArray *hits = [NSMutableArray array];
         unsigned int cnt;
-        Method *methods = class_copyMethodList(cls, &cnt);
-        for (unsigned int i = 0; i < cnt; i++) {
-            NSString *sel = NSStringFromSelector(method_getName(methods[i]));
-            if (classMatches || matchesFilter(sel)) {
-                [keptMethods addObject:[NSString stringWithFormat:@"  - %@", sel]];
-            }
-        }
-        free(methods);
-
-        methods = class_copyMethodList(object_getClass(cls), &cnt);
-        for (unsigned int i = 0; i < cnt; i++) {
-            NSString *sel = NSStringFromSelector(method_getName(methods[i]));
-            if (classMatches || matchesFilter(sel)) {
-                [keptClassMethods addObject:[NSString stringWithFormat:@"  + %@", sel]];
-            }
-        }
-        free(methods);
-
         Ivar *ivars = class_copyIvarList(cls, &cnt);
-        for (unsigned int i = 0; i < cnt; i++) {
-            NSString *iv = [NSString stringWithUTF8String:ivar_getName(ivars[i])] ?: @"?";
-            if (classMatches || matchesFilter(iv)) {
-                [keptIvars addObject:[NSString stringWithFormat:@"  ivar: %@ : %s",
-                    iv, ivar_getTypeEncoding(ivars[i])]];
-            }
+        for (unsigned int i = 0; i < cnt && hits.count < 5; i++) {
+            NSString *n = [NSString stringWithUTF8String:ivar_getName(ivars[i])] ?: @"";
+            if (matchesFilter(n)) [hits addObject:n];
         }
         free(ivars);
-
         objc_property_t *props = class_copyPropertyList(cls, &cnt);
-        for (unsigned int i = 0; i < cnt; i++) {
-            NSString *pn = [NSString stringWithUTF8String:property_getName(props[i])] ?: @"?";
-            if (classMatches || matchesFilter(pn)) {
-                [keptProps addObject:[NSString stringWithFormat:@"  prop: %@ : %s",
-                    pn, property_getAttributes(props[i])]];
-            }
+        for (unsigned int i = 0; i < cnt && hits.count < 5; i++) {
+            NSString *n = [NSString stringWithUTF8String:property_getName(props[i])] ?: @"";
+            if (matchesFilter(n)) [hits addObject:n];
         }
         free(props);
+        Method *methods = class_copyMethodList(cls, &cnt);
+        for (unsigned int i = 0; i < cnt && hits.count < 5; i++) {
+            NSString *sel = NSStringFromSelector(method_getName(methods[i]));
+            if (matchesFilter(sel)) [hits addObject:sel];
+        }
+        free(methods);
 
-        BOOL anyMembers = (keptMethods.count || keptClassMethods.count ||
-                           keptIvars.count || keptProps.count);
-        if (!classMatches && !anyMembers) continue;
-
-        classHits++;
-        [out appendFormat:@"\n=== %@ ===\n", name];
-        Class sup = class_getSuperclass(cls);
-        if (sup) [out appendFormat:@"  super: %@\n", NSStringFromClass(sup)];
-
-        for (NSString *l in keptMethods)      [out appendFormat:@"%@\n", l];
-        for (NSString *l in keptClassMethods) [out appendFormat:@"%@\n", l];
-        for (NSString *l in keptIvars)        [out appendFormat:@"%@\n", l];
-        for (NSString *l in keptProps)        [out appendFormat:@"%@\n", l];
-    }
-    free(classes);
-
-    if (classHits == 0)
-        [out appendString:@"\n(nothing matched)\n"];
-}
-
-static void dumpLoadedImages(NSMutableString *out) {
-    [out appendString:@"\n========================================\n FILTERED LOADED IMAGES\n========================================\n"];
-    uint32_t count = _dyld_image_count();
-    NSInteger hits = 0;
-    for (uint32_t i = 0; i < count; i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (!name) continue;
-        NSString *s = [NSString stringWithUTF8String:name];
-        if (matchesFilter(s)) {
-            [out appendFormat:@"  %@\n", s];
-            hits++;
+        if (hits.count > 0) {
+            [p2Names addObject:@{@"name": name, @"hits": [hits copy]}];
         }
     }
-    if (hits == 0) [out appendString:@"\n(nothing matched)\n"];
 }
 
-static void dumpStrings(NSMutableString *out) {
+// ---------- String scan ----------
+static void scanStrings(NSMutableArray<NSString *> *stringOut) {
     NSString *exec = [[NSBundle mainBundle] executablePath];
     if (!exec) return;
     NSData *data = [NSData dataWithContentsOfFile:exec];
     if (!data) return;
 
-    [out appendString:@"\n========================================\n FILTERED STRINGS (>=4 chars, matching keywords)\n========================================\n"];
     const unsigned char *bytes = data.bytes;
     NSUInteger len = data.length;
     NSMutableString *cur = [NSMutableString string];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
-    __block NSInteger hits = 0;
 
     void (^flush)(void) = ^{
-        if (cur.length < 4) { [cur setString:@""]; return; }
-        NSString *s = cur.copy;
-        if (matchesFilter(s) && ![seen containsObject:s]) {
-            [seen addObject:s];
-            [out appendFormat:@"  %@\n", s];
-            hits++;
+        if (cur.length >= 3 && cur.length <= kMaxStringLen) {
+            NSString *s = cur.copy;
+            if (matchesFilter(s) && looksLikeIdentifier(s) && ![seen containsObject:s]) {
+                [seen addObject:s];
+                [stringOut addObject:s];
+            }
         }
         [cur setString:@""];
     };
@@ -199,74 +308,127 @@ static void dumpStrings(NSMutableString *out) {
     }
     flush();
 
-    if (hits == 0) [out appendString:@"\n(nothing matched)\n"];
+    [stringOut sortUsingSelector:@selector(compare:)];
+    if (stringOut.count > kMaxStrings)
+        [stringOut removeObjectsInRange:NSMakeRange(kMaxStrings, stringOut.count - kMaxStrings)];
 }
 
-static void dumpResources(NSMutableString *out) {
+// ---------- Resource scan ----------
+static void scanResources(NSMutableArray<NSString *> *resOut) {
     NSBundle *b = [NSBundle mainBundle];
     NSString *resPath = [b resourcePath];
     if (!resPath) return;
-
-    [out appendFormat:@"\n========================================\n FILTERED RESOURCES (%@)\n========================================\n", resPath];
     NSDirectoryEnumerator *en = [[NSFileManager defaultManager] enumeratorAtPath:resPath];
     NSString *rel;
-    NSInteger hits = 0;
     while ((rel = [en nextObject])) {
-        if (matchesFilter(rel)) {
-            [out appendFormat:@"  %@\n", rel];
-            hits++;
-        }
+        if (matchesFilter(rel) && rel.length <= kMaxStringLen)
+            [resOut addObject:rel];
     }
-    if (hits == 0) [out appendString:@"\n(nothing matched)\n"];
+    [resOut sortUsingSelector:@selector(compare:)];
+    if (resOut.count > kMaxResources)
+        [resOut removeObjectsInRange:NSMakeRange(kMaxResources, resOut.count - kMaxResources)];
 }
 
+// ---------- Share sheet ----------
 static void presentShareSheet(NSString *path) {
     UIWindow *window = findKeyWindow();
-    if (!window) {
-        NSLog(@"[appdumper] no window — skipping share sheet");
-        return;
-    }
+    if (!window) { NSLog(@"[appdumper] no window"); return; }
     UIViewController *root = topViewController(window.rootViewController);
-    if (!root) {
-        NSLog(@"[appdumper] no root VC — skipping share sheet");
-        return;
-    }
+    if (!root) { NSLog(@"[appdumper] no root VC"); return; }
 
     UIActivityViewController *vc = [[UIActivityViewController alloc]
         initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
     vc.popoverPresentationController.sourceView = window;
     vc.popoverPresentationController.sourceRect = CGRectMake(window.bounds.size.width / 2,
                                                              window.bounds.size.height / 2, 1, 1);
-
     dispatch_async(dispatch_get_main_queue(), ^{
         [root presentViewController:vc animated:YES completion:nil];
     });
 }
 
+// ---------- Master ----------
 static void dumpAll(void) {
     @try {
-        NSMutableString *out = [NSMutableString string];
         NSBundle *b = [NSBundle mainBundle];
+        NSMutableArray *p1Names = [NSMutableArray array];
+        NSMutableArray *p2Names = [NSMutableArray array];
+        NSMutableArray<NSString *> *strings = [NSMutableArray array];
+        NSMutableArray<NSString *> *resources = [NSMutableArray array];
 
-        [out appendString:@"========================================\n APP DUMP (iOS) — FILTERED\n"];
-        [out appendString:@" keywords: coins / currency / gifts + store plumbing\n"];
-        [out appendString:@"========================================\n"];
-        [out appendFormat:@"App:        %@\n", [b objectForInfoDictionaryKey:@"CFBundleName"] ?: @"?"];
-        [out appendFormat:@"Bundle:     %@\n", [b bundlePath]];
-        [out appendFormat:@"Executable: %@\n", [b executablePath]];
-        [out appendFormat:@"Identifier: %@\n", [b bundleIdentifier] ?: @"?"];
-        [out appendFormat:@"Version:    %@ (%@)\n",
+        scanClasses(p1Names, p2Names);
+        scanStrings(strings);
+        scanResources(resources);
+
+        if (p1Names.count > kMaxP1Classes)
+            [p1Names removeObjectsInRange:NSMakeRange(kMaxP1Classes, p1Names.count - kMaxP1Classes)];
+        if (p2Names.count > kMaxP2Classes)
+            [p2Names removeObjectsInRange:NSMakeRange(kMaxP2Classes, p2Names.count - kMaxP2Classes)];
+
+        NSMutableString *out = [NSMutableString string];
+
+        // header
+        [out appendString:@"# APP DUMP — FILTERED (coins/currency/gifts)\n"];
+        [out appendString:@"# Format: P1=name match (highest value) | P2=member match | strings | resources\n"];
+        [out appendFormat:@"# App:        %@\n", [b objectForInfoDictionaryKey:@"CFBundleName"] ?: @"?"];
+        [out appendFormat:@"# Bundle:     %@\n", [b bundleIdentifier] ?: @"?"];
+        [out appendFormat:@"# Version:    %@ (%@)\n",
             [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?",
             [b objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?"];
-        [out appendFormat:@"Device:     %@ iOS %@\n",
+        [out appendFormat:@"# Device:     %@ iOS %@\n",
             [[UIDevice currentDevice] model], [[UIDevice currentDevice] systemVersion]];
-        [out appendFormat:@"Date:       %@\n", [NSDate date]];
-        [out appendFormat:@"Keywords:   %@\n\n", [filterKeywords() componentsJoinedByString:@", "]];
+        [out appendFormat:@"# Date:       %@\n", [NSDate date]];
+        [out appendString:@"#\n"];
+        [out appendFormat:@"# P1 classes:  %lu\n", (unsigned long)p1Names.count];
+        [out appendFormat:@"# P2 classes:  %lu\n", (unsigned long)p2Names.count];
+        [out appendFormat:@"# Strings:     %lu\n", (unsigned long)strings.count];
+        [out appendFormat:@"# Resources:   %lu\n", (unsigned long)resources.count];
+        [out appendString:@"\n"];
 
-        dumpClasses(out);
-        dumpLoadedImages(out);
-        dumpStrings(out);
-        dumpResources(out);
+        // P1 quick-scan list
+        [out appendFormat:@"=== P1 CLASS NAMES (%lu) ===\n", (unsigned long)p1Names.count];
+        for (NSString *n in p1Names) [out appendFormat:@"%@\n", n];
+        [out appendString:@"\n"];
+
+        // P1 detail
+        [out appendFormat:@"=== P1 DETAIL (%lu) ===\n", (unsigned long)p1Names.count];
+        for (NSString *n in p1Names) {
+            Class cls = NSClassFromString(n);
+            if (!cls) continue;
+            appendClassDetail(out, cls, n, YES, nil);
+        }
+        [out appendString:@"\n"];
+
+        // P2 names + hit summary
+        [out appendFormat:@"=== P2 CLASS NAMES (%lu) ===\n", (unsigned long)p2Names.count];
+        for (NSDictionary *d in p2Names) {
+            [out appendFormat:@"%@  (%@)\n", d[@"name"],
+                [d[@"hits"] componentsJoinedByString:@", "]];
+        }
+        [out appendString:@"\n"];
+
+        // P2 detail (only matching members)
+        [out appendFormat:@"=== P2 DETAIL (%lu) ===\n", (unsigned long)p2Names.count];
+        for (NSDictionary *d in p2Names) {
+            Class cls = NSClassFromString(d[@"name"]);
+            if (!cls) continue;
+            appendClassDetail(out, cls, d[@"name"], NO,
+                              [d[@"hits"] componentsJoinedByString:@", "]);
+        }
+        [out appendString:@"\n"];
+
+        // strings
+        [out appendFormat:@"=== STRINGS (%lu) ===\n", (unsigned long)strings.count];
+        for (NSString *s in strings) [out appendFormat:@"%@\n", s];
+        [out appendString:@"\n"];
+
+        // resources
+        [out appendFormat:@"=== RESOURCES (%lu) ===\n", (unsigned long)resources.count];
+        for (NSString *s in resources) [out appendFormat:@"%@\n", s];
+
+        // footer with size
+        NSData *tmp = [out dataUsingEncoding:NSUTF8StringEncoding];
+        [out appendFormat:@"\n# Total: %lu bytes (%.1f KB)\n",
+            (unsigned long)tmp.length, (double)tmp.length / 1024.0];
 
         NSString *path = documentsDumpPath();
         NSError *err = nil;
