@@ -496,24 +496,20 @@ static void deliverDump(NSString *content, NSArray<NSString *> *paths) {
         return;
     }
 
-    // pick the best path: /tmp first, then Documents
     NSString *best = paths.firstObject;
     for (NSString *p in paths) {
         if ([p hasPrefix:@"/tmp/"]) { best = p; break; }
     }
     logLine(@"best path: %@", best);
 
-    // clipboard always
     UIPasteboard.generalPasteboard.string = content;
     logLine(@"clipboard copy done (%lu chars)", (unsigned long)content.length);
 
-    // overlay UI
     if (!createOverlayWindow()) {
         logLine(@"no window scene — skipping UI delivery");
         return;
     }
 
-    // delegate for picker cleanup
     gPickerDelegate = [DumperPickerDelegate new];
     __weak DumperPickerDelegate *weakDel = gPickerDelegate;
     gPickerDelegate.onFinish = ^(BOOL saved) {
@@ -521,19 +517,12 @@ static void deliverDump(NSString *content, NSArray<NSString *> *paths) {
         logLine(@"picker finished saved=%d", saved);
         if (strongDel) strongDel.onFinish = nil;
         cleanupOverlay();
-        if (!saved) {
-            // optional: show alert with path so user can still get it
-            // (we already copied to clipboard)
-        }
     };
 
-    // 1) document picker → Save to Files / Downloads
     presentDocumentPicker(best, ^{
-        // 2) fallback share sheet
         presentShareSheet(best);
     });
 
-    // 3) hard fallback after 6s if nothing is presented
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (gOverlayVC && gOverlayVC.presentedViewController == nil) {
@@ -622,7 +611,6 @@ static void dumpAll(void) {
         NSArray<NSString *> *paths = writeDumpToDisk(out);
         deliverDump(out, paths);
 
-        // write log next to dump
         NSString *logPath = @"/tmp/app_dumper_log.txt";
         [gLog writeToFile:logPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         NSLog(@"[appdumper] log at %@", logPath);
